@@ -1,0 +1,11 @@
+node_modules/
+.next/
+coverage/
+*.tsbuildinfo
+dist/
+.env
+.env.*
+!.env.example
+
+test-results/
+.tsupgrader/
