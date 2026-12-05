@@ -1,12 +1,15 @@
 import { defineConfig, devices } from '@playwright/test';
 
+const port = process.env.PLAYWRIGHT_PORT ?? '3101';
+const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? `http://127.0.0.1:${port}`;
+
 export default defineConfig({
   testDir: './tests/e2e',
   timeout: 30_000,
   fullyParallel: false,
   reporter: [['list']],
   use: {
-    baseURL: 'http://127.0.0.1:3000',
+    baseURL,
     browserName: 'chromium',
     headless: true,
     ...devices['Desktop Chrome'],
@@ -15,12 +18,12 @@ export default defineConfig({
   webServer: {
     command: 'npm run start:e2e',
     env: {
-      PORT: '3000',
+      PORT: port,
       STATESYNC_MEMORY: '1',
-      SESSION_SECRET: 'e2e-secret',
+      SESSION_SECRET: 'e2e-test-secret-must-be-at-least-thirty-two-characters',
     },
-    url: 'http://127.0.0.1:3000',
-    reuseExistingServer: true,
+    url: baseURL,
+    reuseExistingServer: false,
     timeout: 120_000,
   },
 });

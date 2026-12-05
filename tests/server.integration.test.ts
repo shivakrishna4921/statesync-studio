@@ -22,6 +22,7 @@ class MemoryStore implements EventStore {
   readonly events: SyncEvent[] = [];
   readonly states = new Map<string, MaterializedState>();
   sequence = 0;
+  eventsAfterError: Error | null = null;
   async findUser(name: string) { return this.users.find((user) => user.name === name) ?? null; }
   async findUserById(id: string) { return this.users.find((user) => user.id === id) ?? null; }
   async createUser(name: string, role: User['role'], passwordHash: string) {
@@ -50,7 +51,10 @@ class MemoryStore implements EventStore {
     this.states.set(docId, state);
     return { accepted, duplicates, conflicts: state.conflicts, state };
   }
-  async eventsAfter(docId: string, afterSeq: number) { return this.events.filter((event) => event.doc_id === docId && (event.server_seq ?? 0) > afterSeq); }
+  async eventsAfter(docId: string, afterSeq: number) {
+    if (this.eventsAfterError) throw this.eventsAfterError;
+    return this.events.filter((event) => event.doc_id === docId && (event.server_seq ?? 0) > afterSeq);
+  }
   async allEvents(docId: string) { return this.events.filter((event) => event.doc_id === docId); }
   async saveVersion(_docId: string, upToSeq: number, _snapshot: MaterializedState) { return { id: `version-${upToSeq}`, up_to_seq: upToSeq }; }
 }
@@ -81,12 +85,32 @@ describe('Milestone 2 sync server integration', () => {
     const duplicate = await app.inject({
       method: 'POST',
       url: '/api/auth/register',
-      payload: { username: 'editor', password: 'attacker-secret', role: 'editor' },
+      payload: { username: 'editor', password: 'attacker-secret', role: 'viewer' },
     });
     expect(duplicate.statusCode).toBe(409);
     expect(duplicate.json()).toMatchObject({ error: 'account_exists' });
     const editorLogin = await app.inject({ method: 'POST', url: '/api/session', payload: { name: 'editor', password: 'editor-demo' } });
     expect(editorLogin.statusCode).toBe(200);
+
+    const privilegeEscalation = await app.inject({
+      method: 'POST',
+      url: '/api/auth/register',
+      payload: { username: 'new-editor', password: 'custom-secret', role: 'editor' },
+    });
+    expect(privilegeEscalation.statusCode).toBe(400);
+    expect(await store.findUser('new-editor')).toBeNull();
+  });
+
+  it('returns a generic server error instead of leaking database details', async () => {
+    const { app, store, editorToken } = await setup();
+    store.eventsAfterError = new Error('postgres connection details');
+    const response = await app.inject({
+      method: 'GET',
+      url: `/api/docs/${docId}/events`,
+      headers: { authorization: `Bearer ${editorToken}` },
+    });
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({ error: 'internal_server_error' });
   });
 
   it('requires the current password to change an account password', async () => {
@@ -96,6 +120,7 @@ describe('Milestone 2 sync server integration', () => {
       url: '/api/auth/password',
       payload: { username: 'editor', currentPassword: 'wrong-password', newPassword: 'new-editor-pass' },
     });
+
     expect(rejected.statusCode).toBe(401);
     const accepted = await app.inject({
       method: 'POST',
@@ -105,6 +130,13 @@ describe('Milestone 2 sync server integration', () => {
     expect(accepted.statusCode).toBe(200);
     expect((await app.inject({ method: 'POST', url: '/api/session', payload: { name: 'editor', password: 'editor-demo' } })).statusCode).toBe(401);
     expect((await app.inject({ method: 'POST', url: '/api/session', payload: { name: 'editor', password: 'new-editor-pass' } })).statusCode).toBe(200);
+  });
+
+  it('rejects malformed sign-in fields with a user-safe 401 response', async () => {
+    const { app } = await setup();
+    const response = await app.inject({ method: 'POST', url: '/api/session', payload: { name: {}, password: 'a'.repeat(257) } });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: 'invalid_credentials' });
   });
 
   it('ingests duplicate delivery idempotently and assigns monotonic server_seq', async () => {
@@ -121,6 +153,29 @@ describe('Milestone 2 sync server integration', () => {
     const response = await app.inject({ method: 'POST', url: `/api/docs/${docId}/events`, headers: { authorization: `Bearer ${viewerToken}` }, payload: { events: [ev('viewer-event', 'viewer-device', 1, 1)] } });
     expect(response.statusCode).toBe(403);
     expect(response.json().error).toBe('viewer_cannot_write');
+  });
+
+  it('rejects viewer conflict-resolution writes over WebSocket', async () => {
+    const { app, port, viewerToken } = await setup();
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?doc_id=${docId}&token=${viewerToken}`);
+    const error = new Promise<string>((resolve, reject) => {
+      socket.once('error', reject);
+      socket.on('message', (raw) => {
+        const message = JSON.parse(raw.toString()) as { type?: string; error?: string };
+        if (message.type === 'error') resolve(message.error ?? '');
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      socket.once('error', reject);
+      socket.on('message', (raw) => {
+        if ((JSON.parse(raw.toString()) as { type?: string }).type === 'ready') resolve();
+      });
+    });
+    socket.send(JSON.stringify({ type: 'events', events: [ev('viewer-conflict', 'viewer-device', 1, 1)] }));
+    await expect(error).resolves.toBe('viewer_cannot_write');
+    socket.close();
+    await app.close();
+    apps.splice(apps.indexOf(app), 1);
   });
 
   it('serves catch-up events in global server sequence order', async () => {

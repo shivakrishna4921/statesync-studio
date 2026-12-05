@@ -23,7 +23,8 @@ export class StateSyncDB extends Dexie {
   }
 
   async pendingEvents(docId: string): Promise<LocalEventRecord[]> {
-    return this.events.where('doc_id').equals(docId).filter((event) => !event.acknowledged).toArray();
+    const pending = await this.events.where('doc_id').equals(docId).filter((event) => !event.acknowledged).toArray();
+    return pending.sort((a, b) => a.device_id.localeCompare(b.device_id) || a.device_seq - b.device_seq);
   }
 
   async eventsForDocument(docId: string): Promise<LocalEventRecord[]> {
@@ -35,11 +36,6 @@ export class StateSyncDB extends Dexie {
     await this.snapshots.put({ doc_id: docId, upToSeq, state, savedAt: Date.now() });
   }
 
-  async trimCoveredEvents(docId: string, upToSeq: number): Promise<number> {
-    const covered = await this.events.where('doc_id').equals(docId).filter((event) => event.acknowledged && event.server_seq !== null && event.server_seq <= upToSeq).primaryKeys();
-    if (covered.length) await this.events.bulkDelete(covered);
-    return covered.length;
-  }
 }
 
 export const createStateSyncDB = (name?: string): StateSyncDB => new StateSyncDB(name);

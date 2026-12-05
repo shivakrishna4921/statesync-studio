@@ -72,6 +72,7 @@ function InspectionApp({ deviceId, deviceName, onDeviceNameChange }: { deviceId:
     events: state.recentEvents,
     materialized: state.state,
     role: state.role,
+    authMessage: state.authMessage,
     currentDevice: state.deviceId,
     lastSyncAt: state.lastSyncAt,
     latestServerSeq: state.latestServerSeq,
@@ -87,10 +88,21 @@ function InspectionApp({ deviceId, deviceName, onDeviceNameChange }: { deviceId:
   const accessibility = workspace?.accessibility;
 
   useEffect(() => {
-    void client.store.getState().restoreLocal();
+    let active = true;
+    void client.store.getState().restoreSession()
+      .then(() => {
+        if (active && client.store.getState().role) setMessage('Saved session restored.');
+      })
+      .catch((error) => {
+        if (active) setMessage(error instanceof Error ? error.message : 'Session restoration failed.');
+      });
     const listener = () => { if (navigator.onLine) void client.store.getState().connect(); };
     window.addEventListener('online', listener);
-    return () => window.removeEventListener('online', listener);
+    return () => {
+      active = false;
+      window.removeEventListener('online', listener);
+      client.transport.setOffline(true);
+    };
   }, [client]);
 
   useEffect(() => {
@@ -98,6 +110,10 @@ function InspectionApp({ deviceId, deviceName, onDeviceNameChange }: { deviceId:
     setShouldLoadSample(false);
     if (!snapshot.role) void signIn();
   }, [client, reportId, shouldLoadSample, snapshot.role]);
+
+  useEffect(() => {
+    if (snapshot.authMessage) setMessage(snapshot.authMessage);
+  }, [snapshot.authMessage]);
 
   useEffect(() => {
     if (!inspectorExpanded) return;
@@ -139,9 +155,9 @@ function InspectionApp({ deviceId, deviceName, onDeviceNameChange }: { deviceId:
     setMessage(`Signed in as ${username}.`);
   };
 
-  const registerAccount = async (username: string, accountPassword: string, role: 'editor' | 'viewer') => {
+  const registerAccount = async (username: string, accountPassword: string) => {
     try {
-      await client.transport.register(username, accountPassword, role);
+      await client.transport.register(username, accountPassword, 'viewer');
       await signInAs(username, accountPassword);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Account creation failed.');
@@ -196,13 +212,22 @@ function InspectionApp({ deviceId, deviceName, onDeviceNameChange }: { deviceId:
 
   const resetLocal = async () => {
     if (!window.confirm('Clear only this browser’s local StateSync data?')) return;
-    await client.db.delete();
-    window.location.reload();
+    try {
+      await client.db.delete();
+      window.location.reload();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Local data could not be cleared.');
+    }
   };
 
   const signOut = async () => {
-    await client.db.meta.delete('session');
-    window.location.reload();
+    try {
+      await client.db.meta.delete('session');
+      client.transport.setOffline(true);
+      window.location.reload();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Sign out failed.');
+    }
   };
 
   const loadSample = () => {
@@ -443,7 +468,7 @@ function AccountSignIn({ name, password, setName, setPassword, onSignIn, onRegis
   setName: (value: string) => void;
   setPassword: (value: string) => void;
   onSignIn: () => void;
-  onRegister: (username: string, password: string, role: 'editor' | 'viewer') => Promise<void>;
+  onRegister: (username: string, password: string) => Promise<void>;
   onChangePassword: (username: string, currentPassword: string, newPassword: string) => Promise<void>;
 }) {
   const [showPassword, setShowPassword] = useState(false);
@@ -453,7 +478,6 @@ function AccountSignIn({ name, password, setName, setPassword, onSignIn, onRegis
   const [newPassword, setNewPassword] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
   const [updatedPassword, setUpdatedPassword] = useState('');
-  const [role, setRole] = useState<'editor' | 'viewer'>('editor');
   const [showToolPassword, setShowToolPassword] = useState(false);
 
   return <section className="account-inline" aria-label="Sign in">
@@ -490,19 +514,17 @@ function AccountSignIn({ name, password, setName, setPassword, onSignIn, onRegis
         ? <div className="grid gap-3 sm:grid-cols-2">
           <label className="field-label">New username<input className="field mt-2" autoComplete="username" value={newUsername} onChange={(event) => setNewUsername(event.target.value)} /></label>
           <label className="field-label">New password<input className="field mt-2" type={showToolPassword ? 'text' : 'password'} autoComplete="new-password" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} /></label>
-          <label className="field-label">Role<select className="field mt-2" value={role} onChange={(event) => {
-            if (event.target.value === 'editor' || event.target.value === 'viewer') setRole(event.target.value);
-          }}><option value="editor">Editor</option><option value="viewer">Viewer</option></select></label>
+          <p className="self-center text-sm text-slate-300">New accounts have viewer access.</p>
           <div className="flex items-end gap-3">
             <button type="button" className="button-quiet" onClick={() => setShowToolPassword((value) => !value)} aria-label={showToolPassword ? 'Conceal' : 'Reveal'} aria-pressed={showToolPassword}>{showToolPassword ? 'Hide' : 'Show'} password</button>
-            <button type="button" className="button-primary" disabled={!newUsername.trim() || newPassword.length < 4} onClick={() => void onRegister(newUsername.trim(), newPassword, role)}>Create account</button>
+            <button type="button" className="button-primary" disabled={!newUsername.trim() || newPassword.length < 8} onClick={() => void onRegister(newUsername.trim(), newPassword)}>Create account</button>
           </div>
         </div>
         : <div className="grid gap-3 sm:grid-cols-2">
           <label className="field-label">Current password<input className="field mt-2" type="password" autoComplete="current-password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} /></label>
           <label className="field-label">New password<input className="field mt-2" type="password" autoComplete="new-password" value={updatedPassword} onChange={(event) => setUpdatedPassword(event.target.value)} /></label>
           <p className="self-center text-sm text-slate-300">Changing password for {name || 'the account above'}.</p>
-          <button type="button" className="button-primary" disabled={!name.trim() || !currentPassword || updatedPassword.length < 4} onClick={() => void onChangePassword(name.trim(), currentPassword, updatedPassword)}>Update password</button>
+          <button type="button" className="button-primary" disabled={!name.trim() || !currentPassword || updatedPassword.length < 8} onClick={() => void onChangePassword(name.trim(), currentPassword, updatedPassword)}>Update password</button>
         </div>}
     </div>}
   </section>;
@@ -879,6 +901,7 @@ function SyncInspector({ status, offline, pending, conflicts, events, role, last
               winner
               currentDevice={deviceId}
               deviceName={deviceName}
+              disabled={role !== 'editor'}
               onKeep={() => setPreview(null)}
             />
             <ConflictValue
@@ -887,6 +910,7 @@ function SyncInspector({ status, offline, pending, conflicts, events, role, last
               winner={false}
               currentDevice={deviceId}
               deviceName={deviceName}
+              disabled={role !== 'editor'}
               onKeep={async () => {
                 if (await onResolve(preview, 'other')) {
                   setUndoConflict(preview);
@@ -927,12 +951,13 @@ function ConflictSummary({ conflict, currentDevice, deviceName, role, onPreview,
   </div>;
 }
 
-function ConflictValue({ label, event, winner, currentDevice, deviceName, onKeep }: {
+function ConflictValue({ label, event, winner, currentDevice, deviceName, disabled, onKeep }: {
   label: string;
   event: SyncEvent;
   winner: boolean;
   currentDevice: string;
   deviceName: string;
+  disabled: boolean;
   onKeep: () => void;
 }) {
   return <section className="conflict-card flex flex-col gap-3">
@@ -944,7 +969,7 @@ function ConflictValue({ label, event, winner, currentDevice, deviceName, onKeep
     <p className="truncate font-mono text-xs text-slate-300" title={event.device_id}>{event.device_id}</p>
     <time className="text-sm text-slate-300" dateTime={new Date(eventTimestamp(event.hlc)).toISOString()}>{new Date(eventTimestamp(event.hlc)).toLocaleString()}</time>
     <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-slate-950 p-3 text-sm text-slate-100">{String(event.value)}</pre>
-    <button type="button" className={winner ? 'button-primary' : 'button-secondary'} onClick={onKeep}>Keep this one</button>
+    <button type="button" className={winner ? 'button-primary' : 'button-secondary'} disabled={disabled} onClick={onKeep}>Keep this one</button>
   </section>;
 }
 

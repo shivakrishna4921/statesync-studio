@@ -1,7 +1,14 @@
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { SessionClaims, User } from './types.js';
 
-const secret = () => process.env.SESSION_SECRET ?? 'development-only-change-me';
+const secret = () => {
+  const configured = process.env.SESSION_SECRET;
+  if (process.env.NODE_ENV === 'production' && (!configured || configured.length < 32)) {
+    throw new Error('session_secret_not_configured');
+  }
+  if (configured) return configured;
+  return 'development-only-change-me';
+};
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const decode = <T>(value: string) => JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as T;
 export function hashPassword(password: string): string {
@@ -38,7 +45,8 @@ export function verifySession(token: string): SessionClaims {
   if (!body || !signature) throw new Error('invalid_session');
   const expected = createHmac('sha256', secret()).update(body).digest('base64url');
   if (signature.length !== expected.length || !timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) throw new Error('invalid_session');
-  const claims = decode<SessionClaims>(body);
+  let claims: SessionClaims;
+  try { claims = decode<SessionClaims>(body); } catch { throw new Error('invalid_session'); }
   if (!claims.exp || claims.exp < Math.floor(Date.now() / 1000)) throw new Error('expired_session');
   return claims;
 }

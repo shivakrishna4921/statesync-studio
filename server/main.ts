@@ -3,6 +3,10 @@ import { createPgStore } from './pgStore.js';
 import { MemoryEventStore } from './memoryStore.js';
 import next from 'next';
 
+if (process.env.NODE_ENV === 'production' && (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32)) {
+  throw new Error('SESSION_SECRET must be configured with at least 32 characters in production.');
+}
+
 const store = process.env.STATESYNC_MEMORY === '1' ? new MemoryEventStore() : createPgStore();
 const createNextApp = next as unknown as (options: { dev: boolean; hostname: string }) => { prepare: () => Promise<void>; getRequestHandler: () => (request: import('node:http').IncomingMessage, response: import('node:http').ServerResponse) => void | Promise<void> };
 const nextApp = createNextApp({ dev: false, hostname: '0.0.0.0' });

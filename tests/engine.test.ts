@@ -24,6 +24,13 @@ describe('updated inspection event contract', () => {
     expect(capture.observe(makeEvent('near', 'tablet-b', 2, 1_300_000, 'site.name', 'Near site')).clockWarning).toBe(false);
   });
 
+  it('continues a device sequence after observing its persisted event', () => {
+    const capture = new CaptureLayer('laptop-a', 'report-1', () => 1000);
+    capture.observe(makeEvent('existing', 'laptop-a', 8, 900, 'site.name', 'Pump Station 7'));
+
+    expect(capture.capture({ kind: 'document', path: 'site.name', op: 'set', value: 'North site' }).device_seq).toBe(9);
+  });
+
   it('materializes site, checklist, notes, sign-off, and recomputes risk score', () => {
     const result = reduceEvents('report-1', [
       makeEvent('i1', 'a', 1, 1, 'checklist', item('leak', 'm'), { op: 'insert' }),

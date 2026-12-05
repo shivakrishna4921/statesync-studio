@@ -27,13 +27,22 @@ function broadcast(docId: string, events: SyncEvent[]): void {
 }
 
 export function createApp(store: EventStore, nextHandler?: NextRequestHandler): FastifyInstance {
-  const app = Fastify({ logger: false, bodyLimit: 8 * 1024 * 1024 });
+  const app = Fastify({ logger: process.env.NODE_ENV === 'production', bodyLimit: 8 * 1024 * 1024 });
+  app.setErrorHandler((error, request, reply) => {
+    const statusCode = error instanceof Error && 'statusCode' in error && typeof error.statusCode === 'number' ? error.statusCode : 500;
+    const status = statusCode < 500 ? statusCode : 500;
+    if (status === 500) request.log.error({ err: error }, 'Request failed');
+    return reply.code(status).send({ error: status === 500 ? 'internal_server_error' : error instanceof Error ? error.message : 'request_failed' });
+  });
   app.get('/health', async () => ({ ok: true, service: 'statesync-sync-server' }));
   app.get('/ready', async () => ({ ok: true, service: 'statesync-sync-server', ready: true }));
 
   app.post<{ Body: { name?: string; password?: string } }>('/api/session', async (request, reply) => {
-    const user = await store.findUser(request.body?.name ?? '');
-    if (!user || !request.body?.password || !user.password_hash || !verifyPassword(request.body.password, user.password_hash)) return reply.code(401).send({ error: 'invalid_credentials' });
+    const name = typeof request.body?.name === 'string' ? request.body.name.trim() : '';
+    const password = typeof request.body?.password === 'string' ? request.body.password : '';
+    if (!name || name.length > 64 || !password || password.length > 256) return reply.code(401).send({ error: 'invalid_credentials' });
+    const user = await store.findUser(name);
+    if (!user || !user.password_hash || !verifyPassword(password, user.password_hash)) return reply.code(401).send({ error: 'invalid_credentials' });
     return { token: signSession(user), user: { id: user.id, name: user.name, role: user.role } };
   });
 
@@ -41,11 +50,11 @@ export function createApp(store: EventStore, nextHandler?: NextRequestHandler): 
     const username = typeof request.body?.username === 'string' ? request.body.username.trim() : '';
     const password = request.body?.password;
     const role = request.body?.role;
-    if (!username || username.length > 64 || typeof password !== 'string' || password.length < 4 || password.length > 256 || (role !== 'editor' && role !== 'viewer')) {
+    if (!username || username.length > 64 || typeof password !== 'string' || password.length < 8 || password.length > 256 || (role !== undefined && role !== 'viewer')) {
       return reply.code(400).send({ error: 'invalid_credentials' });
     }
     try {
-      const user = await store.createUser(username, role, hashPassword(password));
+      const user = await store.createUser(username, 'viewer', hashPassword(password));
       return reply.code(201).send({ ok: true, username: user.name, role: user.role });
     } catch (error) {
       if (error instanceof Error && (error.message === 'account_exists' || (error as Error & { code?: string }).code === '23505')) {
@@ -59,7 +68,7 @@ export function createApp(store: EventStore, nextHandler?: NextRequestHandler): 
     const username = typeof request.body?.username === 'string' ? request.body.username.trim() : '';
     const currentPassword = request.body?.currentPassword;
     const newPassword = request.body?.newPassword;
-    if (!username || typeof currentPassword !== 'string' || !currentPassword || typeof newPassword !== 'string' || newPassword.length < 4 || newPassword.length > 256) {
+    if (!username || typeof currentPassword !== 'string' || !currentPassword || typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 256) {
       return reply.code(400).send({ error: 'invalid_credentials' });
     }
     const user = await store.findUser(username);
@@ -78,8 +87,9 @@ export function createApp(store: EventStore, nextHandler?: NextRequestHandler): 
       return { accepted: result.accepted, duplicates: result.duplicates, conflicts: result.conflicts };
     } catch (error) {
       const message = error instanceof Error ? error.message : 'request_failed';
-      const code = message.includes('session') ? 401 : message.includes('viewer') || message.includes('owned') ? 403 : message.includes('invalid_') || message.includes('too_large') ? 400 : 500;
-      return reply.code(code).send({ error: message });
+      const code = message.includes('session') ? 401 : message.includes('viewer') || message.includes('owned') ? 403 : message.includes('not_found') ? 404 : message.includes('invalid_') || message.includes('too_large') ? 400 : 500;
+      if (code === 500) request.log.error({ err: error }, 'Event ingest failed');
+      return reply.code(code).send({ error: code === 500 ? 'internal_server_error' : message });
     }
   });
 
@@ -89,7 +99,12 @@ export function createApp(store: EventStore, nextHandler?: NextRequestHandler): 
       const afterSeq = Number(request.query.after_seq ?? 0);
       if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) return reply.code(400).send({ error: 'invalid_after_seq' });
       return { events: await store.eventsAfter(request.params.docId, afterSeq) };
-    } catch (error) { return reply.code(401).send({ error: error instanceof Error ? error.message : 'invalid_session' }); }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'request_failed';
+      const code = message.includes('session') ? 401 : 500;
+      if (code === 500) request.log.error({ err: error }, 'Event retrieval failed');
+      return reply.code(code).send({ error: code === 500 ? 'internal_server_error' : message });
+    }
   });
 
   app.post<{ Params: { docId: string }; Body: { up_to_seq?: number } }>('/api/docs/:docId/versions', async (request, reply) => {
@@ -101,7 +116,12 @@ export function createApp(store: EventStore, nextHandler?: NextRequestHandler): 
       if (!Number.isSafeInteger(upToSeq) || upToSeq < 0) return reply.code(400).send({ error: 'invalid_up_to_seq' });
       const { reduceEvents } = await import('../engine/index.js');
       return await store.saveVersion(request.params.docId, upToSeq, reduceEvents(request.params.docId, events.filter((event) => (event.server_seq ?? 0) <= upToSeq)));
-    } catch (error) { return reply.code(401).send({ error: error instanceof Error ? error.message : 'invalid_session' }); }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'request_failed';
+      const code = message.includes('session') ? 401 : message.startsWith('invalid_') ? 400 : 500;
+      if (code === 500) request.log.error({ err: error }, 'Version save failed');
+      return reply.code(code).send({ error: code === 500 ? 'internal_server_error' : message });
+    }
   });
 
   app.all('/*', async (request, reply) => {
@@ -127,6 +147,7 @@ export function attachWebSocket(app: FastifyInstance, store: EventStore): WebSoc
       if (!user || user.role !== claims.role || !docId) throw new Error('invalid_session');
       wss.handleUpgrade(request, socket, head, (ws) => {
         const client: SocketClient = { socket: ws, docId, user };
+        const sessionTimer = setTimeout(() => ws.close(4001, 'session_expired'), Math.max(0, claims.exp * 1000 - Date.now()));
         clients.add(client);
         send(ws, { type: 'ready', doc_id: docId });
         ws.on('message', async (raw) => {
@@ -140,9 +161,14 @@ export function attachWebSocket(app: FastifyInstance, store: EventStore): WebSoc
               broadcast(docId, result.accepted);
               send(ws, { type: 'ack', accepted: result.accepted, duplicates: result.duplicates, conflicts: result.conflicts });
             }
-          } catch (error) { send(ws, { type: 'error', error: error instanceof Error ? error.message : 'request_failed' }); }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : 'request_failed';
+            const expected = message.includes('session') || message.includes('viewer') || message.startsWith('invalid_') || message.includes('owned');
+            if (!expected) app.log.error({ err: error }, 'WebSocket request failed');
+            send(ws, { type: 'error', error: expected ? message : 'internal_server_error' });
+          }
         });
-        ws.on('close', () => clients.delete(client));
+        ws.on('close', () => { clearTimeout(sessionTimer); clients.delete(client); });
       });
     } catch { socket.destroy(); }
   });

@@ -17,7 +17,7 @@ services:
     environment:
       PORT: 3000
       DATABASE_URL: postgres://statesync:statesync@postgres:5432/statesync
-      SESSION_SECRET: change-me-in-production
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET to a random value of at least 32 characters}
     ports:
       - "3000:3000"
     depends_on:

@@ -1,8 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 
+const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? `http://127.0.0.1:${process.env.PLAYWRIGHT_PORT ?? '3101'}`;
 const seedDevice = (deviceId: string) => ({
-  storageState: { cookies: [], origins: [{ origin: 'http://127.0.0.1:3000', localStorage: [{ name: 'statesync_device_id', value: deviceId }] }] },
+  storageState: { cookies: [], origins: [{ origin: baseURL, localStorage: [{ name: 'statesync_device_id', value: deviceId }] }] },
 });
 
 async function signIn(page: Page, name = 'editor', password = 'editor-demo') {
@@ -29,7 +30,6 @@ test('shows passwords, creates an account, and changes its password', async ({ p
   await page.getByRole('button', { name: 'Create new account or change password' }).click();
   await page.getByLabel('New username').fill(username);
   await page.getByLabel('New password').fill('custom-password');
-  await page.getByLabel('Role').selectOption('viewer');
   await page.getByRole('button', { name: 'Create account', exact: true }).last().click();
   await expect(page.getByRole('status').filter({ hasText: `Signed in as ${username}.` })).toBeVisible();
 
@@ -154,4 +154,13 @@ test('recovers a cleared browser from the server and treats a retry as idempoten
   expect(retry.ok()).toBeTruthy();
   expect(await retry.json()).toMatchObject({ accepted: [], duplicates: ['10000000-0000-4000-8000-000000000001'] });
   await context.close();
+});
+
+test('restores an authenticated session after a normal page reload', async ({ page }) => {
+  await page.goto('/');
+  await signIn(page);
+  await page.reload();
+
+  await expect(page.getByRole('button', { name: 'User menu' })).toContainText('Account · editor');
+  await expect(page.getByRole('heading', { name: /^Pump Station 7(?: Inspection)?$/ })).toBeVisible();
 });

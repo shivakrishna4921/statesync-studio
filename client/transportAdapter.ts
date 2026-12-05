@@ -8,6 +8,21 @@ export type ChaosIntensity = 'low' | 'medium' | 'high';
 export interface ChaosStats { seed: number; intensity: ChaosIntensity; delayed: number; dropped: number; duplicated: number; reordered: number; recentFaults: string[]; }
 export interface ChaosConfig { seed: number; intensity: ChaosIntensity; enabled: boolean; }
 export class OfflineTransportError extends Error { constructor() { super('transport_offline'); this.name = 'OfflineTransportError'; } }
+export class ApiError extends Error {
+  constructor(readonly code: string) {
+    const messages: Record<string, string> = {
+      invalid_credentials: 'Check the account name and password, then try again.',
+      invalid_session: 'Your session is no longer valid. Sign in again.',
+      expired_session: 'Your session has expired. Sign in again.',
+      missing_session: 'Sign in to sync this inspection.',
+      internal_server_error: 'The server could not complete this request. Please try again.',
+      account_exists: 'That account name is already in use.',
+      viewer_cannot_write: 'Viewer accounts cannot make changes.',
+    };
+    super(messages[code] ?? code);
+    this.name = 'ApiError';
+  }
+}
 
 export class TransportAdapter {
   private readonly fetchImpl: typeof fetch;
@@ -28,7 +43,13 @@ export class TransportAdapter {
   }
 
   get offline(): boolean { return this.offlineOverride || (typeof navigator !== 'undefined' && navigator.onLine === false); }
-  setOffline(value: boolean): void { this.offlineOverride = value; if (value) this.socket?.close(); }
+  setOffline(value: boolean): void {
+    this.offlineOverride = value;
+    if (value) {
+      this.queuedFrames = [];
+      this.socket?.close();
+    }
+  }
   setChaos(config: ChaosConfig | null): void {
     this.chaos = config;
     if (config) {
@@ -59,8 +80,9 @@ export class TransportAdapter {
     this.ensureOnline();
     const response = await this.fetchImpl(this.url(path), { ...init, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}), ...init.headers } });
     if (!response.ok) {
-      const payload = await response.json() as { error?: string };
-      throw new Error(payload.error ?? `transport_http_${response.status}`);
+      let payload: { error?: string } = {};
+      try { payload = await response.json() as { error?: string }; } catch { payload.error = response.status >= 500 ? 'internal_server_error' : `transport_http_${response.status}`; }
+      throw new ApiError(payload.error ?? `transport_http_${response.status}`);
     }
     return response.json() as Promise<T>;
   }
@@ -89,24 +111,38 @@ export class TransportAdapter {
     const securePage = !this.apiBaseUrl && typeof window !== 'undefined' && window.location.protocol === 'https:';
     const scheme = this.apiBaseUrl.startsWith('https:') || securePage ? 'wss' : 'ws';
     const host = this.apiBaseUrl ? this.apiBaseUrl.replace(/^https?/, scheme) : `${scheme}://${typeof window !== 'undefined' ? window.location.host : 'localhost:3000'}`;
-    this.socket = this.websocketFactory(`${host}/ws?doc_id=${encodeURIComponent(docId)}&token=${encodeURIComponent(token)}`);
-    this.socket.onopen = () => { this.reconnectAttempt = 0; callbacks.onStatus?.('online'); this.sendFrame({ type: 'catch_up', after_seq: afterSeq }); };
-    this.socket.onmessage = (message) => {
-      const payload = JSON.parse(String(message.data)) as { type?: string; events?: SyncEvent[] };
+    const socket = this.websocketFactory(`${host}/ws?doc_id=${encodeURIComponent(docId)}&token=${encodeURIComponent(token)}`);
+    this.socket = socket;
+    socket.onopen = () => {
+      this.reconnectAttempt = 0;
+      callbacks.onStatus?.('online');
+      this.flushFrames();
+      this.sendFrame({ type: 'catch_up', after_seq: afterSeq });
+    };
+    socket.onmessage = (message) => {
+      let payload: { type?: string; events?: SyncEvent[] };
+      try { payload = JSON.parse(String(message.data)) as { type?: string; events?: SyncEvent[] }; } catch {
+        callbacks.onStatus?.('reconnecting');
+        socket.close();
+        return;
+      }
       if (payload.type !== 'events' || !payload.events) return;
       if (this.chance('drop')) { this.recordFault('dropped'); return; }
       const deliver = async () => {
         await this.chaosDelay();
         const events = [...payload.events!];
         if (this.chance('reorder')) { this.recordFault('reordered'); events.reverse(); }
-        callbacks.onEvents(events);
-        if (this.chance('duplicate')) { this.recordFault('duplicated'); callbacks.onEvents(events); }
+        await callbacks.onEvents(events);
+        if (this.chance('duplicate')) { this.recordFault('duplicated'); await callbacks.onEvents(events); }
       };
-      void deliver();
+      void deliver().catch(() => {
+        callbacks.onStatus?.('reconnecting');
+        socket.close();
+      });
     };
-    this.socket.onclose = () => { this.socket = null; if (!this.offlineOverride) callbacks.onStatus?.('reconnecting'); };
-    this.socket.onerror = () => callbacks.onStatus?.('reconnecting');
-    return this.socket;
+    socket.onclose = () => { if (this.socket === socket) this.socket = null; if (!this.offlineOverride) callbacks.onStatus?.('reconnecting'); };
+    socket.onerror = () => { callbacks.onStatus?.('reconnecting'); socket.close(); };
+    return socket;
   }
 
   sendFrame(payload: unknown): void {

@@ -44,6 +44,8 @@ export class PgEventStore implements EventStore {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      const document = await client.query('SELECT id FROM documents WHERE id = $1 FOR UPDATE', [docId]);
+      if (!document.rows[0]) throw new Error('document_not_found');
       const accepted: SyncEvent[] = [];
       const duplicates: string[] = [];
       for (const input of events) {

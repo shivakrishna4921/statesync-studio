@@ -16,7 +16,7 @@ const fakeSocketFactory = () => {
   return socket;
 };
 
-afterEach(async () => { for (const socket of sockets.splice(0)) socket.close(); vi.unstubAllGlobals(); });
+afterEach(async () => { for (const socket of sockets.splice(0)) socket.close(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('Milestone 3 Dexie local persistence', () => {
   it('persists events across a simulated browser reload', async () => {
@@ -30,18 +30,60 @@ describe('Milestone 3 Dexie local persistence', () => {
     await second.delete();
   });
 
-  it('trims only acknowledged events covered by a saved server snapshot', async () => {
-    const name = `trim-${Date.now()}-${Math.random()}`;
+  it('restores a saved session and continues the local device sequence after reload', async () => {
+    const name = `session-reload-${Date.now()}-${Math.random()}`;
     const db = createStateSyncDB(name);
-    await db.events.bulkPut([
-      { ...event('covered', 1, 4), acknowledged: true, server_seq: 4 },
-      { ...event('pending', 2), acknowledged: false, server_seq: null },
-      { ...event('future', 3, 6), acknowledged: true, server_seq: 6 },
-    ]);
-    expect(await db.trimCoveredEvents(docId, 4)).toBe(1);
-    expect((await db.eventsForDocument(docId)).map((item) => item.event_id)).toEqual(['future', 'pending']);
+    await db.events.put({ ...event('persisted', 8), acknowledged: false, server_seq: null });
+    await db.meta.put({ key: 'session', value: { token: 'saved-token', user: { id: 'editor', name: 'editor', role: 'editor' } } });
+    const transport = new TransportAdapter();
+    transport.setOffline(true);
+    const client = createClientStore({ docId, deviceId: 'device-a', db, transport, now: () => 100 });
+
+    await client.store.getState().restoreSession();
+    await client.store.getState().capture({ kind: 'document', path: 'title', op: 'set', value: 'after reload' });
+
+    expect(client.store.getState()).toMatchObject({ token: 'saved-token', role: 'editor', pendingCount: 2 });
+    expect(client.store.getState().state?.document.title).toBe('after reload');
+    expect((await db.pendingEvents(docId)).map((item) => item.device_seq)).toEqual([8, 9]);
     await db.delete();
   });
+
+  it('clears an expired saved session and exposes the sign-in message', async () => {
+    const name = `expired-session-${Date.now()}-${Math.random()}`;
+    const db = createStateSyncDB(name);
+    await db.meta.put({ key: 'session', value: { token: 'expired-token', user: { id: 'editor', name: 'editor', role: 'editor' } } });
+    const transport = new TransportAdapter({
+      fetchImpl: async () => response({ error: 'expired_session' }, 401),
+    });
+    const client = createClientStore({ docId, deviceId: 'device-a', db, transport });
+
+    await client.store.getState().restoreSession();
+
+    expect(client.store.getState()).toMatchObject({
+      token: null,
+      role: null,
+      authMessage: 'Your session has expired. Sign in again.',
+    });
+    expect(await db.meta.get('session')).toBeUndefined();
+    await db.delete();
+  });
+
+  it('keeps event history when saving a snapshot so reload can reconstruct state', async () => {
+    const name = `version-snapshot-${Date.now()}-${Math.random()}`;
+    const db = createStateSyncDB(name);
+    const record = { ...event('versioned', 1, 3), acknowledged: true, server_seq: 3 };
+    await db.events.put(record);
+    const transport = new TransportAdapter({ fetchImpl: async (input) => String(input).includes('/api/session')
+      ? response({ token: 'token', user: { id: 'editor', name: 'editor', role: 'editor' } })
+      : response({ id: 'version-3', up_to_seq: 3 }) });
+    const client = createClientStore({ docId, deviceId: 'device-a', db, transport });
+    await client.store.getState().login('editor', 'password');
+    await client.store.getState().saveVersion();
+
+    expect(await db.events.get('versioned')).toEqual(record);
+    await db.delete();
+  });
+
 });
 
 describe('Milestone 3 TransportAdapter and Zustand sync loop', () => {
@@ -75,7 +117,35 @@ describe('Milestone 3 TransportAdapter and Zustand sync loop', () => {
     expect(await db.workspace_state.get([docId, 'device-a'])).toMatchObject({
       state: { stage: 'Notes', selection: ['check-1'], activeSection: 'evidence' },
     });
+
     expect(client.store.getState().pendingCount).toBe(4);
+    await db.delete();
+  });
+
+  it('flushes an offline queue in causal chunks under the API batch limit', async () => {
+    const name = `large-outbox-${Date.now()}-${Math.random()}`;
+    const db = createStateSyncDB(name);
+    const batchSizes: number[] = [];
+    let serverSeq = 0;
+    const transport = new TransportAdapter({
+      fetchImpl: async (input, init) => {
+        if (String(input).includes('/api/session')) return response({ token: 'token', user: { id: 'editor', name: 'editor', role: 'editor' } });
+        const body = JSON.parse(String(init?.body)) as { events: SyncEvent[] };
+        batchSizes.push(body.events.length);
+        return response({ accepted: body.events.map((item) => ({ ...item, server_seq: ++serverSeq })), duplicates: [] });
+      },
+    });
+    const client = createClientStore({ docId, deviceId: 'device-a', db, transport, now: () => 100 });
+    await client.store.getState().login('editor', 'password');
+    await client.store.getState().captureMany(Array.from({ length: 101 }, (_, index) => ({
+      kind: 'document' as const,
+      path: 'title',
+      op: 'set' as const,
+      value: `value-${index}`,
+    })));
+
+    expect(batchSizes).toEqual([100, 1]);
+    expect(await db.pendingEvents(docId)).toHaveLength(0);
     await db.delete();
   });
 
@@ -138,6 +208,29 @@ describe('Milestone 3 TransportAdapter and Zustand sync loop', () => {
     expect(requests.some((request) => request.startsWith('GET') && request.includes('after_seq'))).toBe(true);
     expect(requests.some((request) => request.startsWith('POST') && request.includes('/events'))).toBe(true);
     expect((await db.eventsForDocument(docId)).filter((item) => item.device_id === 'device-a' && item.acknowledged)).not.toHaveLength(0);
+    await db.delete();
+  });
+
+  it('automatically reconnects a closed WebSocket using backoff', async () => {
+    const name = `auto-reconnect-${Date.now()}-${Math.random()}`;
+    const db = createStateSyncDB(name);
+    const transport = new TransportAdapter({
+      fetchImpl: async (input) => String(input).includes('/api/session')
+        ? response({ token: 'token', user: { id: 'editor', name: 'editor', role: 'editor' } })
+        : response({ events: [] }),
+      websocketFactory: fakeSocketFactory,
+    });
+    const client = createClientStore({ docId, deviceId: 'device-a', db, transport });
+    await client.store.getState().login('editor', 'password');
+    await client.store.getState().connect();
+    expect(sockets).toHaveLength(1);
+
+    (sockets[0] as unknown as WebSocket).onclose?.({} as CloseEvent);
+    expect(client.store.getState().reconnectAttempt).toBe(500);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+
+    expect(sockets).toHaveLength(2);
+    vi.useRealTimers();
     await db.delete();
   });
 });

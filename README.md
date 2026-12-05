@@ -38,13 +38,13 @@ Third-party runtime/dev packages used include Next.js, React, Fastify, `ws`, `pg
 
 - `engine/`: fixed-width string HLC and seen-vector event schema, CaptureLayer, deterministic inspection-report reducer, conflict rules, accessibility-aware restore, and SyncEngine.
 - `server/`: Fastify HTTP fallback, ws transport, signed sessions, PostgreSQL EventStore, migrations, and seed.
-- `migrations/001_initial.sql`: all seven PRD tables.
+- `migrations/001_initial.sql` and `002_event_sequence_per_document.sql`: PRD tables and per-document device sequence uniqueness.
 
 The client imports `CaptureLayer`, `SyncEngine`, `reduceEvents`, and `restore` from `engine/`. It does not duplicate HLC, reducer, or conflict logic.
 
 ## Milestone 3 client
 
-- `client/db.ts`: Dexie stores for `events`, `snapshots`, `workspace_state`, and `meta`. Events are written immediately as unacknowledged and trimmed only when acknowledged and covered by a saved snapshot.
+- `client/db.ts`: Dexie stores for `events`, `snapshots`, `workspace_state`, and `meta`. Events are written immediately as unacknowledged and retained as the replay log; snapshots do not compact history until restore supports snapshot baselines.
 - `client/transportAdapter.ts`: the single HTTP/WebSocket boundary for login, catch-up, event ingestion, version saving, simulated offline mode, browser online detection, paused frames, and exponential backoff.
 - `client/store.ts`: Zustand sync loop wiring local capture, restore, catch-up, pending-drain, workspace persistence, conflicts, status, and snapshot cleanup.
 - `public/sw.js`: app-shell/static cache with `/api/*` and `/ws` explicitly left on the network.
@@ -60,7 +60,7 @@ npm run test:e2e
 npm run build
 ```
 
-Current evidence: 19 Vitest tests pass across engine, server, client, and seeded chaos suites; TypeScript checking, the Next.js production build, and four Playwright tests pass, including the full two-device journey. Browser evidence covers offline edits, pending queue growth, cross-device context restore, focus/accessibility restoration, concurrent checklist-note conflict metadata, reconnect convergence, viewer API rejection, cleared-browser server recovery, idempotent retry, keyboard-visible shell navigation, stable local device identity across reload, and phone-width rendering. The combined production entry point was directly verified with HTTP 200 `/`, `/health`, and `/ready` responses. Docker container smoke execution is not claimed because Docker is unavailable in this sandbox.
+Current evidence: 34 Vitest tests pass across engine, server, client, and seeded chaos suites; TypeScript checking, the Next.js production build, and seven Playwright tests pass, including the full two-device journey and session restoration after reload. Browser evidence covers offline edits, pending queue growth, causal batch replay, cross-device context restore, focus/accessibility restoration, concurrent checklist-note conflict metadata, reconnect convergence, viewer rejection over HTTP and WebSocket, cleared-browser server recovery, idempotent retry, keyboard-visible shell navigation, stable local device identity across reload, and phone-width rendering. The combined production entry point was directly verified with HTTP 200 `/`, `/health`, and `/ready` responses. Docker container smoke execution was not run in this audit.
 
 ## Two-minute judge test
 
@@ -84,9 +84,10 @@ The Next.js client and Fastify/WebSocket server run together through the same-or
 
 ## Deployment smoke test
 
-The Fastify service listens on `PORT` (default `3000`) and exposes unauthenticated `GET /health` and `GET /ready` probes. The container includes a Docker healthcheck against `/health`. Compose supplies `DATABASE_URL`, `PORT`, and `SESSION_SECRET`; replace the development `SESSION_SECRET` before any public deployment. The PostgreSQL service must become healthy before migrations, seed data, and the server start.
+The Fastify service listens on `PORT` (default `3000`) and exposes unauthenticated `GET /health` and `GET /ready` probes. The container includes a Docker healthcheck against `/health`. Production startup requires a unique random `SESSION_SECRET` of at least 32 characters; Compose refuses to start without it. The PostgreSQL service must become healthy before migrations, seed data, and the server start.
 
 ```sh
+# Set SESSION_SECRET in your shell to a unique random value of at least 32 characters first.
 docker compose up --build
 curl http://localhost:3000/health
 curl http://localhost:3000/ready

@@ -29,6 +29,6 @@ export class CaptureLayer {
   private seen: SeenVector = {};
   readonly clock: HybridLogicalClock;
   constructor(readonly deviceId: string, private readonly docId: string, private readonly now: () => number = () => Date.now()) { this.clock = new HybridLogicalClock(deviceId, now); }
-  observe(event: SyncEvent): { clockWarning: boolean } { this.seen[event.device_id] = Math.max(this.seen[event.device_id] ?? 0, event.device_seq); const clockWarning = isClockSkewed(event.hlc, this.now()); this.clock.observe(event.hlc); return { clockWarning }; }
+  observe(event: SyncEvent): { clockWarning: boolean } { this.seen[event.device_id] = Math.max(this.seen[event.device_id] ?? 0, event.device_seq); if (event.device_id === this.deviceId) this.deviceSeq = Math.max(this.deviceSeq, event.device_seq); const clockWarning = isClockSkewed(event.hlc, this.now()); this.clock.observe(event.hlc); return { clockWarning }; }
   capture(input: CaptureInput): SyncEvent { this.deviceSeq += 1; const event: SyncEvent = { event_id: createEventId(), device_id: this.deviceId, device_seq: this.deviceSeq, hlc: this.clock.tick(), seen: { ...this.seen }, doc_id: this.docId, kind: input.kind, path: input.path, op: input.op, value: input.value, server_seq: null }; this.seen[this.deviceId] = this.deviceSeq; return event; }
 }
