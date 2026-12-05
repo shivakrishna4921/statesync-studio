@@ -1,0 +1,28 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: statesync
+      POSTGRES_USER: statesync
+      POSTGRES_PASSWORD: statesync
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U statesync -d statesync"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  server:
+    build: .
+    environment:
+      PORT: 3000
+      DATABASE_URL: postgres://statesync:statesync@postgres:5432/statesync
+      SESSION_SECRET: change-me-in-production
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["sh", "-c", "node --import tsx server/migrate.ts && node --import tsx server/seed.ts && node --import tsx server/main.ts"]
+volumes:
+  postgres-data:
