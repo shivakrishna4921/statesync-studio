@@ -37,7 +37,7 @@ export function reduceEvents(docId: string, events: readonly SyncEvent[]): Mater
   for (const event of allDocumentEvents) if (event.op === 'restore' && event.path.match(/^checklist\.[^\.]+$/)) { const id = checklistId(event.path)!; const tombstone = tombstones.get(id); if (tombstone && eventOrder(event, tombstone) > 0) tombstones.delete(id); }
   for (const [itemId, tombstone] of tombstones) {
     document.checklistTombstones[itemId] = clone(tombstone);
-    for (const event of allDocumentEvents) if (checklistItemId(event) === itemId && event !== tombstone && !(event.op === 'delete' && event.path === `checklist.${itemId}`)) conflict(tombstone, event, 'delete-wins');
+    for (const event of allDocumentEvents) if (checklistItemId(event) === itemId && event !== tombstone && !(event.op === 'delete' && event.path === `checklist.${itemId}`) && isConcurrent(tombstone, event)) conflict(tombstone, event, 'delete-wins');
   }
 
   const orderedByPath = [...byPath].sort(([a], [b]) => Number(b.startsWith('@checklist:')) - Number(a.startsWith('@checklist:')));
@@ -45,7 +45,26 @@ export function reduceEvents(docId: string, events: readonly SyncEvent[]): Mater
     const active = candidates.filter((event) => { const id = checklistItemId(event); return !id || !tombstones.has(id) || event.op === 'delete' || restoresChecklistItem(event); });
     if (!active.length) continue;
     const winner = [...active].sort(eventOrder).at(-1)!;
-    for (const candidate of active) if (candidate !== winner && isConcurrent(winner, candidate)) conflict(winner, candidate, 'lww');
+    for (let firstIndex = 0; firstIndex < active.length; firstIndex += 1) {
+      for (let secondIndex = firstIndex + 1; secondIndex < active.length; secondIndex += 1) {
+        const first = active[firstIndex];
+        const second = active[secondIndex];
+        if (!isConcurrent(first, second)) continue;
+        const firstWins = eventOrder(first, second) > 0;
+        const pairWinner = firstWins ? first : second;
+        const pairLoser = firstWins ? second : first;
+        const hasExplicitResolution = allDocumentEvents.some((event) =>
+          event.op === 'restore'
+          && event.path === pairLoser.path
+          && eventOrder(event, first) > 0
+          && eventOrder(event, second) > 0
+          && (event.seen[first.device_id] ?? 0) >= first.device_seq
+          && (event.seen[second.device_id] ?? 0) >= second.device_seq);
+        if (hasExplicitResolution || first === winner || second === winner) {
+          conflict(pairWinner, pairLoser, 'lww');
+        }
+      }
+    }
     if (winner.op === 'delete') continue;
     if (winner.op === 'restore' && winner.path.match(/^checklist\.[^\.]+$/)) { const item = clone(winner.value) as InspectionReport['checklist'][string]; document.checklist[item.id] = item; continue; }
     if (winner.path === 'checklist' && (winner.op === 'insert' || winner.op === 'set')) { const item = clone(winner.value) as InspectionReport['checklist'][string]; document.checklist[item.id] = item; continue; }
@@ -53,6 +72,22 @@ export function reduceEvents(docId: string, events: readonly SyncEvent[]): Mater
     else setPath(document as unknown as Record<string, unknown>, winner.path, winner.value);
   }
   document.riskScore = computeRiskScore(document.checklist);
+
+  for (const item of conflicts) {
+    const resolution = allDocumentEvents.filter((event) =>
+      event.op === 'restore'
+      && event.path === item.path
+      && eventOrder(event, item.winner_event) > 0
+      && eventOrder(event, item.loser_event) > 0
+      && (event.seen[item.winner_event.device_id] ?? 0) >= item.winner_event.device_seq
+      && (event.seen[item.loser_event.device_id] ?? 0) >= item.loser_event.device_seq)
+      .sort(eventOrder)
+      .at(-1);
+    if (resolution) {
+      item.status = 'resolved';
+      item.resolution_event = clone(resolution);
+    }
+  }
 
   const workspaceByDevice: Record<string, WorkspaceState> = {};
   for (const [deviceId, deviceEvents] of contextByDevice) {

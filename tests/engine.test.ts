@@ -77,11 +77,41 @@ describe('updated deterministic merge rules', () => {
     expect(sequential.conflicts).toHaveLength(0);
   });
 
+  it('marks a conflict resolved only after a causal restore observes both versions', () => {
+    const result = reduceEvents('report-1', [
+      makeEvent('winner', 'a', 1, 10, 'checklist.leak.note', 'Current value'),
+      makeEvent('loser', 'b', 1, 10, 'checklist.leak.note', 'Previous value'),
+      makeEvent('resolution', 'a', 2, 11, 'checklist.leak.note', 'Current value', {
+        op: 'restore',
+        seen: { a: 1, b: 1 },
+      }),
+      makeEvent('resolution-again', 'a', 3, 12, 'checklist.leak.note', 'Previous value', {
+        op: 'restore',
+        seen: { a: 2, b: 1 },
+      }),
+    ]);
+
+    expect(result.conflicts).toHaveLength(1);
+    expect(result.conflicts[0].status).toBe('resolved');
+    expect(result.conflicts[0].resolution_event?.event_id).toBe('resolution-again');
+  });
+
   it('makes checklist delete win over a late edit and retains the edit', () => {
     const result = reduceEvents('report-1', [makeEvent('edit', 'b', 1, 99, 'checklist.leak.note', 'restore me'), makeEvent('delete', 'a', 1, 1, 'checklist.leak', null, { op: 'delete' })]);
     expect(result.document.checklist.leak).toBeUndefined();
     expect(result.document.checklistTombstones.leak.event_id).toBe('delete');
     expect(result.conflicts.some((conflict) => conflict.reason === 'delete-wins' && conflict.loser_event.event_id === 'edit')).toBe(true);
+  });
+
+  it('does not report a delete-wins conflict for a sequential same-device edit and delete', () => {
+    const result = reduceEvents('report-1', [
+      makeEvent('insert', 'a', 1, 1, 'checklist', item('leak', 'm'), { op: 'insert' }),
+      makeEvent('edit', 'a', 2, 2, 'checklist.leak.status', 'fail', { seen: { a: 1 } }),
+      makeEvent('delete', 'a', 3, 3, 'checklist.leak', null, { op: 'delete', seen: { a: 2 } }),
+    ]);
+
+    expect(result.document.checklist.leak).toBeUndefined();
+    expect(result.conflicts).toHaveLength(0);
   });
 
   it('does not let a field-level restore recreate a deleted checklist item', () => {

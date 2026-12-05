@@ -98,7 +98,7 @@ export class PgEventStore implements EventStore {
     await client.query(
       `INSERT INTO conflicts (id, doc_id, path, winner_event, loser_event, status, reason)
        VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7)
-       ON CONFLICT (id) DO NOTHING`,
+       ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status`,
       [conflict.id, conflict.doc_id, conflict.path, JSON.stringify(conflict.winner_event), JSON.stringify(conflict.loser_event), conflict.status, conflict.reason],
     );
   }

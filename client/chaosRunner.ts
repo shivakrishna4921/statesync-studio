@@ -10,7 +10,7 @@ const canonical = (value: unknown): string => {
 const hash = (value: unknown): string => { let result = 2166136261; for (const character of canonical(value)) { result ^= character.charCodeAt(0); result = Math.imul(result, 16777619); } return (result >>> 0).toString(16).padStart(8, '0'); };
 
 export function runSeededChaos(seed = 417, operations = 80): ChaosRunResult {
-  const started = Date.now(); let randomState = seed >>> 0; const random = () => { randomState = (1664525 * randomState + 1013904223) >>> 0; return randomState / 0x100000000; };
+  const started = performance.now(); let randomState = seed >>> 0; const random = () => { randomState = (1664525 * randomState + 1013904223) >>> 0; return randomState / 0x100000000; };
   const a = new CaptureLayer('laptop-a', 'inspection-report-1', () => 1_000_000); const b = new CaptureLayer('tablet-b', 'inspection-report-1', () => 1_000_000); const events: SyncEvent[] = [];
   for (let index = 0; index < operations; index += 1) { const source = random() < .5 ? a : b; const device = source.deviceId; if (index % 11 === 0) events.push(source.capture({ kind: 'context', path: 'stage', op: 'set', value: ['Site', 'Checklist', 'Notes', 'Sign-off'][index % 4] as string })); else events.push(source.capture({ kind: 'document', path: index % 3 === 0 ? 'notes' : 'site.name', op: 'set', value: `${device}-operation-${index}` })); }
   const queue = [...events]; let dropped = 0; let duplicated = 0; let reordered = 0;
@@ -20,5 +20,5 @@ export function runSeededChaos(seed = 417, operations = 80): ChaosRunResult {
   delivered.push(...events.filter((event) => !delivered.some((item) => item.event_id === event.event_id)));
   const first = new SyncEngine('inspection-report-1'); const second = new SyncEngine('inspection-report-1'); first.applyMany(delivered); second.applyMany([...delivered].reverse());
   const firstHash = hash(first.getState()); const secondHash = hash(second.getState()); const referenceHash = hash(reduceEvents('inspection-report-1', events));
-  return { seed, operations, delivered: delivered.length, dropped, duplicated, reordered, elapsedMs: Date.now() - started, deviceHash: firstHash === secondHash ? firstHash : `${firstHash}/${secondHash}`, referenceHash, converged: firstHash === secondHash && firstHash === referenceHash };
+  return { seed, operations, delivered: delivered.length, dropped, duplicated, reordered, elapsedMs: performance.now() - started, deviceHash: firstHash === secondHash ? firstHash : `${firstHash}/${secondHash}`, referenceHash, converged: firstHash === secondHash && firstHash === referenceHash };
 }

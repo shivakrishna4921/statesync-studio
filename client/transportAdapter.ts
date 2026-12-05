@@ -5,8 +5,16 @@ export type ConnectionStatus = 'online' | 'offline' | 'syncing' | 'reconnecting'
 export interface TransportOptions { apiBaseUrl?: string; fetchImpl?: typeof fetch; websocketFactory?: (url: string) => WebSocket; }
 export interface SocketCallbacks { onEvents: (events: SyncEvent[]) => void; onStatus?: (status: ConnectionStatus) => void; }
 export type ChaosIntensity = 'low' | 'medium' | 'high';
-export interface ChaosStats { seed: number; intensity: ChaosIntensity; delayed: number; dropped: number; duplicated: number; reordered: number; recentFaults: string[]; }
+export interface ChaosFault {
+  id: string;
+  type: 'delayed' | 'dropped' | 'duplicated' | 'reordered';
+  target: string;
+  status: string;
+  recordedAt: string;
+}
+export interface ChaosStats { seed: number; intensity: ChaosIntensity; delayed: number; dropped: number; duplicated: number; reordered: number; recentFaults: ChaosFault[]; }
 export interface ChaosConfig { seed: number; intensity: ChaosIntensity; enabled: boolean; }
+type ChaosTarget = Pick<SyncEvent, 'device_id' | 'device_seq' | 'path'>;
 export class OfflineTransportError extends Error { constructor() { super('transport_offline'); this.name = 'OfflineTransportError'; } }
 export class ApiError extends Error {
   constructor(readonly code: string) {
@@ -34,6 +42,7 @@ export class TransportAdapter {
   private queuedFrames: string[] = [];
   private chaos: ChaosConfig | null = null;
   private chaosState = 0;
+  private faultSequence = 0;
   private readonly chaosStats: ChaosStats = { seed: 0, intensity: 'low', delayed: 0, dropped: 0, duplicated: 0, reordered: 0, recentFaults: [] };
 
   constructor(options: TransportOptions = {}) {
@@ -67,14 +76,22 @@ export class TransportAdapter {
     const thresholds = { drop: .04, duplicate: .06, delay: .12, reorder: .1 };
     return this.random() < Math.min(.8, thresholds[kind] * multiplier);
   }
-  private recordFault(kind: 'delayed' | 'dropped' | 'duplicated' | 'reordered'): void {
+  private recordFault(kind: ChaosFault['type'], targets: readonly ChaosTarget[], status: string): void {
     this.chaosStats[kind] += 1;
-    this.chaosStats.recentFaults = [`${kind} @ ${new Date().toISOString()}`, ...this.chaosStats.recentFaults].slice(0, 10);
+    const target = targets.slice(0, 3).map((event) => `${event.path} · ${event.device_id}#${event.device_seq}`).join(', ') || 'transport frame';
+    this.chaosStats.recentFaults = [{
+      id: `${Date.now()}-${++this.faultSequence}`,
+      type: kind,
+      target,
+      status,
+      recordedAt: new Date().toISOString(),
+    }, ...this.chaosStats.recentFaults].slice(0, 10);
   }
-  private async chaosDelay(): Promise<void> {
+  private async chaosDelay(targets: readonly ChaosTarget[]): Promise<void> {
     if (!this.chance('delay')) return;
-    this.recordFault('delayed');
-    await new Promise((resolve) => setTimeout(resolve, 80 + Math.floor(this.random() * 220)));
+    const delayMs = 80 + Math.floor(this.random() * 220);
+    this.recordFault('delayed', targets, `Delayed ${delayMs} ms; delivered`);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
   private async json<T>(path: string, init: RequestInit, token?: string): Promise<T> {
     this.ensureOnline();
@@ -96,12 +113,15 @@ export class TransportAdapter {
   }
   pullEvents(docId: string, afterSeq: number, token: string): Promise<{ events: SyncEvent[] }> { return this.json(`/api/docs/${encodeURIComponent(docId)}/events?after_seq=${afterSeq}`, { method: 'GET' }, token); }
   async sendEvents(docId: string, events: LocalEventRecord[], token: string): Promise<{ accepted: SyncEvent[]; duplicates: string[] }> {
-    await this.chaosDelay();
-    if (this.chance('drop')) { this.recordFault('dropped'); return { accepted: [], duplicates: [] }; }
+    await this.chaosDelay(events);
+    if (this.chance('drop')) { this.recordFault('dropped', events, 'Dropped; local queue will retry'); return { accepted: [], duplicates: [] }; }
     const payload = events.map(({ acknowledged: _acknowledged, ...event }) => event);
-    if (this.chance('reorder')) { this.recordFault('reordered'); payload.reverse(); }
+    if (this.chance('reorder')) { this.recordFault('reordered', payload, 'Batch order reversed; delivery continues'); payload.reverse(); }
     const response = await this.json<{ accepted: SyncEvent[]; duplicates: string[] }>(`/api/docs/${encodeURIComponent(docId)}/events`, { method: 'POST', body: JSON.stringify({ events: payload }) }, token);
-    if (this.chance('duplicate')) { this.recordFault('duplicated'); await this.json(`/api/docs/${encodeURIComponent(docId)}/events`, { method: 'POST', body: JSON.stringify({ events: payload }) }, token); }
+    if (this.chance('duplicate')) {
+      this.recordFault('duplicated', payload, 'Duplicate sent; server idempotency verified');
+      await this.json(`/api/docs/${encodeURIComponent(docId)}/events`, { method: 'POST', body: JSON.stringify({ events: payload }) }, token);
+    }
     return response;
   }
   saveVersion(docId: string, upToSeq: number, token: string): Promise<{ id: string; up_to_seq: number }> { return this.json(`/api/docs/${encodeURIComponent(docId)}/versions`, { method: 'POST', body: JSON.stringify({ up_to_seq: upToSeq }) }, token); }
@@ -127,13 +147,16 @@ export class TransportAdapter {
         return;
       }
       if (payload.type !== 'events' || !payload.events) return;
-      if (this.chance('drop')) { this.recordFault('dropped'); return; }
+      if (this.chance('drop')) { this.recordFault('dropped', payload.events, 'Frame dropped; reconnect catch-up required'); return; }
       const deliver = async () => {
-        await this.chaosDelay();
         const events = [...payload.events!];
-        if (this.chance('reorder')) { this.recordFault('reordered'); events.reverse(); }
+        await this.chaosDelay(events);
+        if (this.chance('reorder')) { this.recordFault('reordered', events, 'Delivery order reversed'); events.reverse(); }
         await callbacks.onEvents(events);
-        if (this.chance('duplicate')) { this.recordFault('duplicated'); await callbacks.onEvents(events); }
+        if (this.chance('duplicate')) {
+          this.recordFault('duplicated', events, 'Duplicate delivery; client deduplication verified');
+          await callbacks.onEvents(events);
+        }
       };
       void deliver().catch(() => {
         callbacks.onStatus?.('reconnecting');

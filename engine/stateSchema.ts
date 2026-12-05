@@ -51,7 +51,7 @@ export interface WorkspaceState {
   updatedAt: HlcTimestamp;
 }
 export interface MaterializedState { document: InspectionReport; workspaceByDevice: Record<string, WorkspaceState>; activeDeviceId: string | null; conflicts: ConflictRecord[]; }
-export interface ConflictRecord { id: string; doc_id: string; path: string; winner_event: SyncEvent; loser_event: SyncEvent; status: 'open' | 'resolved'; reason: 'lww' | 'delete-wins' | 'clock-warning'; }
+export interface ConflictRecord { id: string; doc_id: string; path: string; winner_event: SyncEvent; loser_event: SyncEvent; resolution_event?: SyncEvent; status: 'open' | 'resolved'; reason: 'lww' | 'delete-wins' | 'clock-warning'; }
 
 export const initialDocument = (docId: string): InspectionReport => ({
   id: docId, title: '', stage: 'Site', site: { name: '', address: '', visitDate: '' }, checklist: {}, checklistTombstones: {}, notes: '',

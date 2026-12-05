@@ -61,7 +61,8 @@ test('adds a checklist item without a client-side exception', async ({ page }) =
   expect(clientErrors).toEqual([]);
 });
 
-test('two isolated devices resume, conflict, reconnect, converge, and reject viewer writes', async ({ browser, request }) => {
+test('two-device demo resumes Tablet B, syncs risk, resolves an offline conflict, and converges', async ({ browser, request }) => {
+  test.setTimeout(60_000);
   const laptopDeviceId = `browser-laptop-a-${randomUUID()}`;
   const tabletDeviceId = `browser-tablet-b-${randomUUID()}`;
   const laptop = await browser.newContext(seedDevice(laptopDeviceId));
@@ -73,53 +74,105 @@ test('two isolated devices resume, conflict, reconnect, converge, and reject vie
   await signIn(laptopPage);
   await laptopPage.getByRole('button', { name: /^Checklist/ }).click();
   await expect(laptopPage.getByRole('heading', { name: 'Checklist', exact: true })).toBeVisible();
-  await laptopPage.getByRole('button', { name: 'Select Check for pump leaks' }).click();
-  await laptopPage.getByLabel('Text size').selectOption('large');
-  await laptopPage.getByLabel('High contrast').click();
-  await expect(laptopPage.getByLabel('High contrast')).toBeChecked();
-  await laptopPage.getByLabel('Reduced motion').click();
-  await expect(laptopPage.getByLabel('Reduced motion')).toBeChecked();
-  await expect(laptopPage.getByText(`Device: ${laptopDeviceId}`, { exact: true })).toBeVisible();
-
-  await laptopPage.getByRole('button', { name: 'Take sync offline' }).click();
-  await expect(laptopPage.getByRole('button', { name: 'Offline mode is on' })).toBeVisible();
-  const pumpLeakItem = laptopPage.getByRole('article').filter({ hasText: 'Check for pump leaks' });
-  const laptopNote = pumpLeakItem.getByPlaceholder('Add a note for this check');
-  await laptopNote.fill('Laptop A offline inspection note');
-  await laptopNote.blur();
-  await expect(laptopPage.getByText('1 waiting')).toBeVisible();
+  const laptopPumpLeakItem = laptopPage.getByRole('article').filter({ has: laptopPage.getByRole('heading', { name: 'Check for pump leaks', exact: true }) });
+  await expect(laptopPumpLeakItem).toHaveCount(1);
 
   await tabletPage.goto('/');
   await signIn(tabletPage);
-  await expect(tabletPage.getByText('Checklist · 1 selected').first()).toBeVisible();
-  const laptopContext = tabletPage.getByRole('button', { name: new RegExp(laptopDeviceId) });
-  await expect(laptopContext).toContainText('Pending offline changes stay on source device');
-  await laptopContext.click();
-  await expect.poll(() => tabletPage.locator('#workspace-band').evaluate((element) => element.getBoundingClientRect().top)).toBeLessThan(200);
-  await expect(tabletPage.getByRole('status').filter({ hasText: `Restored from ${laptopDeviceId}` })).toBeVisible();
-  await expect(tabletPage.getByRole('button', { name: /^Checklist/ })).toHaveClass(/stage-tab-active/);
-  await expect(tabletPage.getByRole('button', { name: 'Select Check for pump leaks' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(tabletPage.getByLabel('Text size')).toHaveValue('large');
+  await tabletPage.getByRole('button', { name: /^Checklist/ }).click();
+  const tabletPumpLeakItem = tabletPage.getByRole('article').filter({ has: tabletPage.getByRole('heading', { name: 'Check for pump leaks', exact: true }) });
+  await expect(tabletPumpLeakItem).toHaveCount(1);
+  await laptopPumpLeakItem.getByRole('radio', { name: 'Fail' }).click();
+  await expect(laptopPage.getByLabel(/^Live risk:/)).toContainText('2 failed');
+  await expect(tabletPumpLeakItem.getByRole('radio', { name: 'Fail' })).toBeChecked();
+  await expect(tabletPage.getByLabel(/^Live risk:/)).toContainText('2 failed');
+  await laptopPumpLeakItem.getByRole('radio', { name: 'Pass' }).click();
+  await expect(tabletPumpLeakItem.getByRole('radio', { name: 'Pass' })).toBeChecked();
+  await expect(tabletPage.getByLabel(/^Live risk:/)).toContainText('1 failed');
+
+  await tabletPage.getByRole('button', { name: 'Select Check for pump leaks' }).click();
+  await tabletPage.getByLabel('Text size').selectOption('large');
+  await tabletPage.getByLabel('High contrast').click();
   await expect(tabletPage.getByLabel('High contrast')).toBeChecked();
+  await tabletPage.getByLabel('Reduced motion').click();
   await expect(tabletPage.getByLabel('Reduced motion')).toBeChecked();
-  await expect(tabletPage.locator('#check-item-pump-leak')).toBeFocused();
+  await expect(tabletPage.getByText(`Device: ${tabletDeviceId}`, { exact: true })).toBeVisible();
+  await expect(tabletPage.getByText('0 waiting')).toBeVisible();
 
-  const tabletPumpLeakItem = tabletPage.getByRole('article').filter({ hasText: 'Check for pump leaks' });
+  await laptopPage.evaluate(() => {
+    const scrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (options) {
+      window.sessionStorage.setItem(
+        'resume-scroll-behavior',
+        typeof options === 'object' && options ? options.behavior ?? 'auto' : 'auto',
+      );
+      scrollIntoView.call(this, options);
+    };
+  });
+  const tabletContext = laptopPage.getByRole('button', { name: new RegExp(tabletDeviceId) });
+  await expect(tabletContext).toContainText('Pending offline changes stay on source device');
+  await tabletContext.click();
+  await expect.poll(() => laptopPage.locator('#workspace-band').evaluate((element) => element.getBoundingClientRect().top)).toBeLessThan(200);
+  await expect(laptopPage.getByRole('heading', { name: /^Restored from Tablet B · / })).toBeVisible();
+  await expect(laptopPage.getByRole('status').filter({ hasText: 'Restored to Checklist, item 3 of 5. 4 changes recovered.' })).toHaveText('Restored to Checklist, item 3 of 5. 4 changes recovered.');
+  await expect(laptopPage.getByRole('button', { name: /^Checklist/ })).toHaveClass(/stage-tab-active/);
+  await expect(laptopPage.getByRole('button', { name: 'Select Check for pump leaks' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(laptopPage.getByLabel('Text size')).toHaveValue('large');
+  await expect(laptopPage.getByLabel('High contrast')).toBeChecked();
+  await expect(laptopPage.getByLabel('Reduced motion')).toBeChecked();
+  await expect(laptopPage.locator('html')).toHaveAttribute('data-text-size', 'large');
+  await expect(laptopPage.locator('main.app-shell')).toHaveClass(/high-contrast/);
+  await expect(laptopPage.locator('main.app-shell')).toHaveClass(/reduced-motion/);
+  await expect(laptopPage.getByLabel('Reduced motion')).toBeFocused();
+  expect(await laptopPage.evaluate(() => window.sessionStorage.getItem('resume-scroll-behavior'))).toBe('auto');
+  await expect(laptopPage.getByText('0 waiting')).toBeVisible();
+
+  await tabletPage.getByRole('button', { name: 'Take sync offline' }).click();
+  await expect(tabletPage.getByRole('button', { name: 'Offline mode is on' })).toBeVisible();
   const tabletNote = tabletPumpLeakItem.getByPlaceholder('Add a note for this check');
-  await tabletNote.fill('Tablet B concurrent inspection note');
+  await tabletNote.fill('Tablet B offline inspection note');
   await tabletNote.blur();
-  await expect(tabletPage.getByText('0 waiting')).toBeVisible();
+  await expect(tabletPage.getByRole('status').filter({ hasText: 'Offline' })).toContainText('(2 changes waiting)');
 
-  await laptopPage.getByRole('button', { name: 'Offline mode is on' }).click();
-  await expect(laptopPage.getByText(/online|syncing/).first()).toBeVisible();
-  await expect(laptopPage.getByText('Laptop A offline inspection note')).toBeVisible();
-  await expect(laptopPage.getByText('conflict', { exact: false }).first()).toBeVisible({ timeout: 10_000 });
-  await expect(tabletPage.getByText('Winner ·', { exact: false }).first()).toBeVisible({ timeout: 10_000 });
-  await expect(tabletPage.getByText(laptopDeviceId, { exact: true }).first()).toBeVisible();
-  await expect(tabletPage.getByText(tabletDeviceId, { exact: true }).first()).toBeVisible();
-  await tabletPage.getByRole('button', { name: 'Restore other value' }).click();
+  const laptopNote = laptopPumpLeakItem.getByPlaceholder('Add a note for this check');
+  await laptopNote.fill('Laptop A concurrent inspection note');
+  await laptopNote.blur();
+  await expect(laptopPage.getByText('0 waiting')).toBeVisible();
+
+  await tabletPage.getByRole('button', { name: 'Offline mode is on' }).click();
+  await expect(tabletPage.getByRole('button', { name: 'Take sync offline' })).toBeVisible();
   await expect(tabletPage.getByText('0 waiting')).toBeVisible();
-  await expect(laptopPage.getByText('0 waiting')).toBeVisible({ timeout: 10_000 });
+  await expect(tabletPage.getByText('1 conflict to review', { exact: false })).toBeVisible({ timeout: 10_000 });
+  await expect(tabletPage.getByRole('button', { name: 'Preview conflict' })).toHaveCount(1);
+  await tabletPage.getByRole('button', { name: 'Preview conflict' }).click();
+  const conflictPreview = tabletPage.getByRole('dialog');
+  await expect(conflictPreview.getByRole('heading', { name: 'Conflict preview' })).toBeVisible();
+  await expect(conflictPreview.getByText(/^Winning value · (Laptop A|Tablet B)$/)).toBeVisible();
+  await expect(conflictPreview.locator('time')).toHaveCount(2);
+  await expect(conflictPreview.getByText('Tablet B offline inspection note', { exact: true })).toBeVisible();
+  await expect(conflictPreview.getByText('Laptop A concurrent inspection note', { exact: true })).toBeVisible();
+  await conflictPreview.getByRole('button', { name: 'Close conflict preview' }).click();
+  await tabletPage.getByRole('button', { name: 'Restore other value' }).click();
+  await expect(tabletPage.getByRole('status').filter({ hasText: 'Conflict choice saved.' })).toBeVisible();
+  await expect(tabletPage.getByText('Choice saved', { exact: true })).toBeVisible();
+  await expect(tabletPage.getByRole('button', { name: 'Restore superseded value' })).toBeVisible();
+  await tabletPage.getByText('Previous / superseded value').click();
+  await expect(tabletPage.getByText('Laptop A concurrent inspection note', { exact: true }).last()).toBeVisible();
+
+  await laptopPage.getByRole('button', { name: 'Run 80-operation convergence test' }).click();
+  const chaosResult = laptopPage.getByRole('status', { name: 'Chaos test result' });
+  await expect(laptopPage.getByRole('button', { name: 'Run 80-operation convergence test' })).toHaveText('Run Chaos Test');
+  await expect(chaosResult).toContainText('Converged successfully');
+  await expect(chaosResult).toContainText('80 randomized operations');
+  await expect(chaosResult).toContainText('Both devices have matching state hashes.');
+  for (const label of ['Delayed', 'Dropped', 'Duplicated', 'Reordered']) {
+    await expect(laptopPage.getByText(label, { exact: true })).toBeVisible();
+  }
+  const hashes = chaosResult.locator('code.hash-value');
+  await expect(hashes).toHaveCount(2);
+  const laptopHash = (await hashes.nth(0).textContent())?.trim() ?? '';
+  expect(laptopHash).not.toBe('');
+  await expect(hashes.nth(1)).toHaveText(laptopHash);
 
   const viewerSession = await request.post('/api/session', { data: { name: 'viewer', password: 'viewer-demo' } });
   expect(viewerSession.ok()).toBeTruthy();
@@ -130,6 +183,36 @@ test('two isolated devices resume, conflict, reconnect, converge, and reject vie
 
   await laptop.close();
   await tablet.close();
+});
+
+test('viewer can browse stages but cannot change report or accessibility data', async ({ page }) => {
+  await page.goto('/');
+  await signIn(page, 'viewer', 'viewer-demo');
+
+  await page.getByRole('button', { name: /^Checklist/ }).click();
+  await expect(page.getByRole('heading', { name: 'Checklist', exact: true })).toBeVisible();
+  const checklistItem = page.getByRole('article').filter({ hasText: 'Check for pump leaks' });
+  await expect(page.getByRole('button', { name: 'Select Check for pump leaks' })).toBeDisabled();
+  await expect(checklistItem.getByRole('radio', { name: 'Fail' })).toBeDisabled();
+  await expect(checklistItem.getByPlaceholder('Add a note for this check')).toBeDisabled();
+  await expect(checklistItem.getByRole('button', { name: 'Remove item' })).toBeDisabled();
+  await expect(page.getByPlaceholder('New checklist item')).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Add item', exact: true })).toBeDisabled();
+  await expect(page.getByLabel('Text size')).toBeDisabled();
+  await expect(page.getByLabel('High contrast')).toBeDisabled();
+  await expect(page.getByLabel('Reduced motion')).toBeDisabled();
+
+  await page.getByRole('button', { name: /^Notes/ }).click();
+  await expect(page.getByLabel('Inspection notes')).toBeDisabled();
+  await expect(page.getByLabel(/Evidence note/)).toBeDisabled();
+  await page.getByRole('button', { name: /^Sign-off/ }).click();
+  await expect(page.getByLabel('Inspector name')).toBeDisabled();
+  await expect(page.getByLabel('Declaration')).toBeDisabled();
+  await expect(page.getByLabel(/I confirm that this inspection/)).toBeDisabled();
+  await page.getByRole('button', { name: /^Site/ }).click();
+  await expect(page.getByLabel('Site name')).toBeDisabled();
+  await expect(page.getByLabel('Visit date')).toBeDisabled();
+  await expect(page.getByLabel('Address')).toBeDisabled();
 });
 
 test('recovers a cleared browser from the server and treats a retry as idempotent', async ({ browser, request }) => {
