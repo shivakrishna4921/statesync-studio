@@ -80,7 +80,7 @@ The browser acceptance fixture uses an in-memory EventStore because this sandbox
 npm run dev
 ```
 
-The Next.js client and Fastify/WebSocket server run together through the same-origin combined entry point. The Docker Compose file starts PostgreSQL, applies the migration and seed, and serves the full application on port 3000.
+The Next.js client and Fastify/WebSocket server run together through the same-origin combined entry point. The container applies the database migration and seeds missing demo data before starting the server; Docker Compose also starts PostgreSQL and waits for it to become healthy.
 
 ## Deployment smoke test
 

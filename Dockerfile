@@ -20,4 +20,4 @@ COPY --from=build /app/server ./server
 COPY --from=build /app/migrations ./migrations
 EXPOSE 3000
 HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=5 CMD wget -qO- http://127.0.0.1:3000/health || exit 1
-CMD ["node", "--import", "tsx", "server/main.ts"]
+CMD ["sh", "-c", "node --import tsx server/migrate.ts && node --import tsx server/seed.ts && node --import tsx server/main.ts"]
