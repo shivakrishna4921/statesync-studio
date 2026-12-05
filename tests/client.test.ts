@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createStateSyncDB, type LocalEventRecord } from '../client/db.js';
 import { createClientStore } from '../client/store.js';
 import { OfflineTransportError, TransportAdapter } from '../client/transportAdapter.js';
@@ -16,7 +16,7 @@ const fakeSocketFactory = () => {
   return socket;
 };
 
-afterEach(async () => { for (const socket of sockets.splice(0)) socket.close(); });
+afterEach(async () => { for (const socket of sockets.splice(0)) socket.close(); vi.unstubAllGlobals(); });
 
 describe('Milestone 3 Dexie local persistence', () => {
   it('persists events across a simulated browser reload', async () => {
@@ -45,6 +45,21 @@ describe('Milestone 3 Dexie local persistence', () => {
 });
 
 describe('Milestone 3 TransportAdapter and Zustand sync loop', () => {
+  it('uses secure WebSockets for a same-origin HTTPS page', () => {
+    vi.stubGlobal('window', { location: { protocol: 'https:', host: 'statesync.example' } });
+    let socketUrl = '';
+    const transport = new TransportAdapter({
+      websocketFactory: (url) => {
+        socketUrl = url;
+        return fakeSocketFactory();
+      },
+    });
+
+    transport.connectSocket(docId, 'token', 0, { onEvents: () => {} });
+
+    expect(socketUrl).toBe(`wss://statesync.example/ws?doc_id=${docId}&token=token`);
+  });
+
   it('persists a context restore as one local batch', async () => {
     const name = `context-batch-${Date.now()}-${Math.random()}`;
     const db = createStateSyncDB(name);

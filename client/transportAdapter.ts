@@ -86,7 +86,8 @@ export class TransportAdapter {
 
   connectSocket(docId: string, token: string, afterSeq: number, callbacks: SocketCallbacks): WebSocket {
     this.ensureOnline();
-    const scheme = this.apiBaseUrl.startsWith('https') ? 'wss' : 'ws';
+    const securePage = !this.apiBaseUrl && typeof window !== 'undefined' && window.location.protocol === 'https:';
+    const scheme = this.apiBaseUrl.startsWith('https:') || securePage ? 'wss' : 'ws';
     const host = this.apiBaseUrl ? this.apiBaseUrl.replace(/^https?/, scheme) : `${scheme}://${typeof window !== 'undefined' ? window.location.host : 'localhost:3000'}`;
     this.socket = this.websocketFactory(`${host}/ws?doc_id=${encodeURIComponent(docId)}&token=${encodeURIComponent(token)}`);
     this.socket.onopen = () => { this.reconnectAttempt = 0; callbacks.onStatus?.('online'); this.sendFrame({ type: 'catch_up', after_seq: afterSeq }); };
